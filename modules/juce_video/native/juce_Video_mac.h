@@ -108,6 +108,8 @@ struct VideoComponent::Pimpl   : public Base
         }
 
         currentURL = url;
+        stoppedAtEnd = false;
+        ended = false;
 
         jassert (callback != nullptr);
 
@@ -123,6 +125,7 @@ struct VideoComponent::Pimpl   : public Base
         currentFile = File();
         currentURL = {};
         stoppedAtEnd = false;
+        ended = false;
 
        #if JUCE_MAC
         frame = {};
@@ -140,6 +143,7 @@ struct VideoComponent::Pimpl   : public Base
         if (stoppedAtEnd)
             setPosition (0.0);
 
+        ended = false;
         [playerController.getPlayer() play];
         setSpeed (playSpeedMult);
     }
@@ -156,6 +160,7 @@ struct VideoComponent::Pimpl   : public Base
 
     void setPosition (double newPosition)
     {
+        const auto wasEnded = std::exchange (ended, false);
         stoppedAtEnd = false;
 
         if (auto* p = playerController.getPlayer())
@@ -166,6 +171,29 @@ struct VideoComponent::Pimpl   : public Base
             [p seekToTime: t
           toleranceBefore: kCMTimeZero
            toleranceAfter: kCMTimeZero];
+        }
+
+        // A seek to the end ends a stopped video, so the next `play()` starts from 0.
+        const auto duration = getDuration();
+
+        if (! isPlaying() && endAction != VideoComponent::EndAction::loop && duration > 0.0 && newPosition >= duration)
+        {
+            applyEnd();
+
+            // A video that already ended doesn't report the end again.
+            if (wasEnded)
+                return;
+
+            // Post `onEndReached`, as playback does, so it doesn't run inside `setPlayPosition()`.
+            // Call a copy of `onEndReached`, because it may delete the `VideoComponent`.
+            MessageManager::callAsync ([safeThis = SafePointer<Pimpl> (this)]
+                                       {
+                                           if (safeThis == nullptr)
+                                               return;
+
+                                           const auto callback = safeThis->owner.onEndReached;
+                                           NullCheckedInvocation::invoke (callback);
+                                       });
         }
     }
 
@@ -962,6 +990,13 @@ private:
             return;
         }
 
+        applyEnd();
+        NullCheckedInvocation::invoke (owner.onEndReached);
+    }
+
+    // The end of the file stops the video until the next `play()`.
+    void applyEnd()
+    {
         stop();
 
         if (endAction == VideoComponent::EndAction::rewindToStart)
@@ -969,7 +1004,7 @@ private:
         else
             stoppedAtEnd = true;
 
-        NullCheckedInvocation::invoke (owner.onEndReached);
+        ended = true;
     }
 
    #if JUCE_MAC
@@ -1024,6 +1059,7 @@ private:
     String audioOutputDeviceID;
     VideoComponent::EndAction endAction = VideoComponent::EndAction::holdLastFrame;
     bool stoppedAtEnd = false;   // play() starts from 0 while this is set
+    bool ended = false;          // reached the end, until the next `play()`, load, close or seek away from the end
 
    #if JUCE_MAC
     Image frame;
